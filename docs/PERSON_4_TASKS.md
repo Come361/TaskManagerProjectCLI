@@ -22,5 +22,11 @@ Mark an item only after it works on Windows.
       Plain `dashboard` keeps RAM order; the chosen order persists during refresh.
 - [x] Reverse dashboard sort direction with `r` or `reverse`.
       CPU readings marked `--` stay after measured rows.
+- [x] Expose Person 1's name filter and uptime, Person 2's watch and CPU sample
+      interval, and Person 3's services panel through discoverable CLI commands.
+      Checked help, redirected snapshots, and interactive Q/Ctrl+C on Windows.
+- [x] Integrate Person 1's F07 `start <executable>` command and quoted-path
+      input while preserving the existing dashboard commands. Checked a real
+      executable, missing executable, invalid syntax, and regressions on Windows.
 - [x] Complete `MANUAL_TESTS.md` on Windows, recording real-service checks as blocked.
 - [x] Finish README examples, known limits, and demo sequence.

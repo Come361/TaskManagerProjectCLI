@@ -26,6 +26,14 @@ failure.
 | M18 | Optional row counts | Defaults and positive counts show requested rows; invalid counts are rejected | Pass | `cpu`/`memory` showed 5; `cpu 2`/`memory 2` showed 2; `cpu 10`/`memory 10` showed 10; `processes 3` showed 3. Zero, negative, text, and extra arguments returned exit code 1. |
 | M19 | Dashboard sorting | CPU, RAM, threads descending; name, PID ascending; invalid sort rejected | Pass | Live snapshots showed 10 rows in each selected order. Missing CPU readings followed numeric values. Invalid sort names returned exit code 1. |
 | M20 | Reverse dashboard sorting | `dashboard <sort> r` reverses each sort; `dashboard r` reverses RAM | Pass | All five reverse sorts showed 10 rows in the opposite direction. `dashboard cpu reverse` also worked; malformed arguments returned exit code 1. |
+| M21 | Person 1 name filter | Case-insensitive and multiword matches, count limit, and empty result | Pass | `processes 2 --name SVCHOST` showed 2; `--name Memory Compression` showed 1; `-n svchost` worked; unmatched name showed zero rows. Missing filter and invalid count returned exit code 1. |
+| M22 | Person 1 start time and uptime | Uptime increases; inaccessible start time is shown as unavailable | Pass | Temporary PowerShell process increased from 1s to 4s. `process 4` returned exit code 0 and showed unavailable start time/uptime. |
+| M23 | `services` snapshot | Live service counts and rows match Windows | Pass | 139 running and 198 stopped matched `Get-Service`; 15 rows shown with 322 hidden. Invalid extra argument returned exit code 1. |
+| M24 | Interactive `services` | Refreshes in place; Q and Ctrl+C return to prompt | Pass | Observed successive updates in a real terminal; Q and Ctrl+C each closed the panel cleanly. |
+| M25 | Person 2 single-process capture | Returns live CPU/RAM/threads for a valid PID and null for exited/invalid PIDs | Pass | Busy PowerShell PID showed 13.7% CPU; invalid and exited PIDs returned null. |
+| M26 | `watch <pid>` command | Opens a live single-process panel; Q and Ctrl+C return | Pass | Watched an owned PowerShell process in a real terminal; CPU, memory, threads, and uptime updated. Q and Ctrl+C each returned to the prompt. Invalid PID was rejected. |
+| M27 | Adjustable CPU sample interval | CLI accepts and validates a chosen sample duration | Pass | `cpu 3 --interval-ms 250` showed three rows. `cpu --interval-ms 50` returned exit code 1; default remains one second. |
+| M28 | Start an executable | Reports PID; quoted path, missing executable, and bad syntax are handled | Pass | `wintask.cmd start C:\Windows\System32\whoami.exe` returned PID and immediate exit code 0. Interactive quoted `C:\Program Files\Git\cmd\git.exe` worked. Missing executable, missing argument, and extra argument returned exit code 1. |
 
 ## Person 1 integration check — 2026-10-10
 
@@ -119,3 +127,50 @@ failure.
   appeared first; name and PID ran downward. `dashboard r` reversed RAM.
 - The full `reverse` word worked as well. Invalid sort/flag combinations
   returned exit code 1. Unavailable CPU readings remained after measured rows.
+
+## November 12 branch integration check
+
+- Merged Person 2's `person-2/f05-f08` and Person 3's
+  `person-3/service-details` into `main` without conflicts. The normal
+  `dotnet build WinTaskCli.sln --no-restore` passed with zero warnings and
+  zero errors after restoring the new ServiceController package.
+- Rechecked Person 1's November 10 name filter and process start time/uptime.
+  Both worked on live Windows processes. Protected PID 4 showed unavailable
+  start time and uptime without crashing.
+- The `services` snapshot matched `Get-Service` at the same check (139 running,
+  198 stopped); a later run showed 140 running and 197 stopped as services
+  changed. Interactive refresh, Q, and Ctrl+C worked.
+- Person 2's single-process capture returned live CPU, memory, and threads for
+  a busy test process. At this check, its `watch <pid>` CLI view and adjustable
+  CPU sample interval were not yet implemented.
+
+## November 13 user-facing feature check
+
+- Added `watch <pid>` to the CLI using Person 2's single-process capture. A
+  live terminal showed successive snapshots with increasing uptime; Q and
+  Ctrl+C each returned to the prompt. The panel keeps the original process
+  handle so a reused PID cannot silently switch to another process.
+- Exposed the CPU sample duration as `cpu [count] --interval-ms <ms>` with a
+  100–5000 ms range. The normal solution build passed with zero warnings and
+  zero errors. A 100 ms sample finished in 289 ms and a 2000 ms sample in
+  2148 ms including startup. Invalid values and missing watch PIDs returned
+  exit code 1.
+- Through the built CLI, checked help discoverability, case-insensitive name
+  filtering, process uptime, a redirected watch snapshot, the services panel,
+  and a three-row CPU sample. All checks passed.
+- One inaccessible Explorer process returned an access-denied error in `watch`;
+  an owned PowerShell process displayed live values. Windows permissions can
+  limit which processes a user can inspect.
+
+## December 3 Person 1 F07 merge check
+
+- Merged `person-1/Optional-Features` into `main`. Resolved conflicts in the
+  command dispatcher and dashboard command list while keeping the existing
+  filter, watch, services, and CPU interval commands.
+- `dotnet build WinTaskCli.sln --no-restore` passed with zero warnings and zero
+  errors. The public `wintask.cmd` launcher started a chosen executable and
+  reported its PID. Missing executables and invalid start syntax returned
+  readable errors with exit code 1.
+- An interactive quoted path with spaces was accepted. Help and dashboard
+  expose `start`; filtered processes, CPU interval, watch, and services still
+  returned live data after the merge.

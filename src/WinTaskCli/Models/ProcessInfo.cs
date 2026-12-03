@@ -6,5 +6,8 @@ public sealed record ProcessInfo(
     string Name,
     double CpuPercent,
     long MemoryBytes,
-    int ThreadCount);
+    int ThreadCount,
+    DateTimeOffset? StartedAt = null,
+    // Past peak working-set memory in bytes, or null if Windows denies it.
+    long? PeakMemoryBytes = null);
 

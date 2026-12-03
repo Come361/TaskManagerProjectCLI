@@ -103,6 +103,20 @@ public sealed class MemoryMonitor : IMemoryMonitor
             TopProcesses: topProcesses);
     }
 
+    // Read past peak working-set memory for one process, returning null if access is denied or it exits.
+    public static long? TryGetPeakWorkingSetBytes(Process process)
+    {
+        try
+        {
+            return Math.Max(0L, process.PeakWorkingSet64);
+        }
+        catch (Exception exception) when (IsExpectedProcessException(exception))
+        {
+            // Keep going without peak memory if Windows blocks it or the process already exited.
+            return null;
+        }
+    }
+
     // Ignore process races and access restrictions, but keep unexpected errors visible.
     private static bool IsExpectedProcessException(Exception exception) =>
         exception is ArgumentException

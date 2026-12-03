@@ -13,3 +13,9 @@ Mark an item only after it works on Windows.
       See the Windows checks in [MANUAL_TESTS.md](MANUAL_TESTS.md).
 - [x] Hand implementation and known-limit note to Person 4.
       See [PERSON_1_HANDOFF.md](PERSON_1_HANDOFF.md).
+
+## Optional task ownership
+
+- [x] F01 — Process name filter, taken by Person 1.
+- [x] F04 — Show process start time or uptime, taken by Person 1.
+- [x] F07 — Start a process, taken by Person 1.

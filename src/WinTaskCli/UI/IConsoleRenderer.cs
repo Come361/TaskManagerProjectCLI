@@ -26,6 +26,12 @@ public interface IConsoleRenderer
     void ShowMemory(MemorySnapshot snapshot);
     // Show one process summary.
     void ShowProcess(ProcessInfo process, double? cpuPercent);
+    // Show the live single-process panel.
+    void ShowWatch(ProcessInfo process, bool refreshing);
     // Show a process thread list.
     void ShowThreads(IReadOnlyList<ThreadInfo> threads);
+    // Show the live Windows services panel.
+    void ShowServices(IReadOnlyList<WindowsServiceInfo> services, DateTimeOffset updatedAt, bool refreshing, string? nameFilter);
+    // Show details for one Windows service.
+    void ShowServiceDetail(WindowsServiceInfo service);
 }

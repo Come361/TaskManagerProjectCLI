@@ -111,6 +111,64 @@ public sealed class CpuMonitor : ICpuMonitor
     }
 
     // Identify ordinary process races and permission failures.
+    
+    // F08: Seçili PID için hem CPU'yu ölçer hem de ProcessService üzerinden güncel bellek/thread verilerini alır.
+    public ProcessInfo? CaptureSingleProcess(int pid, TimeSpan sampleDuration, IProcessService processService)
+    {
+        if (pid <= 0) return null;
+
+        // 1. Olası bir PID Reuse (işlem ID'si yeniden kullanımı) durumuna karşı sürecin adını ilk başta kaydet
+        string? initialName = null;
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            initialName = p.ProcessName;
+        }
+        catch (Exception exception) when (IsExpectedProcessException(exception))
+        {
+            // Süreç çoktan kapanmış veya okunamıyor.
+            return null;
+        }
+
+        // 2. CPU hesaplamasını senin yazdığın Capture metodu ile yap
+        var snapshot = Capture(sampleDuration);
+
+        // 3. CPU ölçümünden (beklemeden) sonra sürecin hala aynı süreç olduğunu kontrol et (PID Reuse Koruması)
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            if (p.ProcessName != initialName)
+            {
+                return null; // PID başka bir programa geçmiş.
+            }
+        }
+        catch (Exception exception) when (IsExpectedProcessException(exception))
+        {
+            return null; // Süreç bekleme süresi (sampleDuration) içinde kapanmış.
+        }
+
+        // 4. Person 1'in yazdığı servisi kullanarak güncel bellek ve thread verilerini çek
+        var processInfo = processService.GetProcess(pid);
+        if (processInfo == null) return null;
+
+        // 5. Senin hesapladığın CPU yüzdesini, processInfo içine yerleştir.
+        // Snapshot içindeki sözlükte bu PID varsa değerini al, yoksa 0 ata.
+        double cpuPercent = 0;
+        if (snapshot.ProcessCpuPercent.TryGetValue(pid, out var calculatedCpu))
+        {
+            cpuPercent = calculatedCpu;
+        }
+
+        // Tüm verilerin birleştiği yeni nesneyi UI (Person 4) için döndür.
+        return new ProcessInfo(
+            processInfo.ProcessId,
+            processInfo.Name,
+            cpuPercent, // <- Senin hesapladığın canlı CPU!
+            processInfo.MemoryBytes,
+            processInfo.ThreadCount,
+            processInfo.StartedAt
+        );
+    }
     private static bool IsExpectedProcessException(Exception exception) =>
         exception is ArgumentException
             or InvalidOperationException

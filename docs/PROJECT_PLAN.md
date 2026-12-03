@@ -30,14 +30,22 @@ From Windows Terminal, a user can:
 ### Explicitly out of scope
 
 - Graphical UI, mouse support, remote computers, user accounts, or networking
-- Starting, pausing, prioritizing, or scheduling processes
+- Pausing, prioritizing, or scheduling processes
 - Persistent history, database storage, alerts, exporting, or configuration
-- GPU, disk, network, temperature, services, or startup-program monitoring
+- GPU, disk, network, temperature, or startup-program monitoring
 - CI/CD, installers, telemetry, benchmarks, or a formal automated test suite
 - Perfect Task Manager parity or administrator-only system process control
 
 No new feature is added unless an existing MVP item is removed. This prevents
 the four-month calendar from silently turning into a four-month feature scope.
+
+Scope update (2026-11-12): The team approved the optional read-only Windows
+services panel (F02). It shows service names and states and refreshes like the
+dashboard. Service control and detailed service inspection remain out of scope.
+
+Scope update (2026-12-03): F07 adds `start <executable>` for launching one
+user-chosen executable and reporting its PID. It does not run a shell command
+or accept program arguments.
 
 ## 2. Technical approach
 

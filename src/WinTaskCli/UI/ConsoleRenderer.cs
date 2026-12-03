@@ -1,3 +1,4 @@
+using System.Linq;
 using WinTaskCli.Models;
 
 namespace WinTaskCli.UI;
@@ -6,6 +7,7 @@ namespace WinTaskCli.UI;
 public sealed class ConsoleRenderer : IConsoleRenderer
 {
     private const int DashboardWidth = 72;
+    private const int MaxVisibleServices = 15;
 
     // Group commands so the help screen is easy to scan.
     public void ShowHelp()
@@ -14,15 +16,21 @@ public sealed class ConsoleRenderer : IConsoleRenderer
         WriteLine("  A small command-line view of processes and system usage.");
         WriteLine("");
         WriteColoredLine("  PROCESS COMMANDS", ConsoleColor.Cyan);
-        ShowCommand("processes [count]", "List processes (default: all)");
-        ShowCommand("process <pid>", "Show a process and its threads");
+        ShowCommand("processes [count]", "List all; add --name <text> to filter");
+        ShowCommand("process <pid>", "Show threads and current/peak memory");
+        ShowCommand("watch <pid>", "Refresh one process until Q or Ctrl+C");
+        ShowCommand("start <executable>", "Start the chosen executable");
         ShowCommand("kill <pid>", "Confirm before stopping a process");
         ShowCommand("kill <pid> --force", "Stop without confirmation");
         WriteLine("");
         WriteColoredLine("  SYSTEM COMMANDS", ConsoleColor.Cyan);
         ShowCommand("cpu [count]", "Show CPU usage (default: top 5)");
+        ShowCommand("cpu --interval-ms <ms>", "Sample for 100 to 5000 ms; count is optional");
         ShowCommand("memory [count]", "Show memory usage (default: top 5)");
         ShowCommand("dashboard [sort] [r]", "Sort: cpu, ram, threads, name, pid; r reverses");
+        ShowCommand("services", "Show live Windows services panel");
+        ShowCommand("services --name <text>", "Filter services by name");
+        ShowCommand("service <name>", "Show status, startup, description, host PID");
         WriteLine("");
         WriteColoredLine("  OTHER", ConsoleColor.Cyan);
         ShowCommand("help", "Show this help");
@@ -128,9 +136,13 @@ public sealed class ConsoleRenderer : IConsoleRenderer
             ShowProcesses(processes, cpu.ProcessCpuPercent);
             WriteLine("");
             WriteColoredLine("  COMMANDS", ConsoleColor.Cyan);
-            WriteLine("  processes [count], process <pid>, kill <pid>");
-            WriteLine("  cpu [count], memory [count], dashboard [sort] [r]");
-            WriteLine("  help, exit");
+            WriteLine("  processes [count] --name <text>, process <pid>");
+            WriteLine("  watch <pid>, start <executable>, kill <pid>");
+            WriteLine("  cpu [count] --interval-ms <ms>");
+            WriteLine("  memory [count], dashboard [sort] [r], services");
+            WriteLine("  services --name <text>, service <name>");
+            WriteLine("  help, version, exit");
+            WriteMuted("  process <pid> shows current and peak memory");
             WriteMuted("  Add r to reverse; sort: cpu, ram, threads, name, pid");
             if (refreshing)
                 WriteMuted("  Refreshing every 2 seconds. Press Q or Ctrl+C to return.");
@@ -151,9 +163,13 @@ public sealed class ConsoleRenderer : IConsoleRenderer
             WritePanelRow($"{process.ProcessId,6}  {Shorten(process.Name, 20),-20}  {FormatProcessCpu(process.ProcessId, cpu.ProcessCpuPercent),6}  {FormatBytes(process.MemoryBytes),10}  {process.ThreadCount,7}");
         WritePanelBorder('├', '┤');
         WritePanelRow("COMMANDS");
-        WritePanelRow("processes [count], process <pid>, kill <pid>, help");
-        WritePanelRow("cpu [count], memory [count], dashboard [sort] [r]");
-        WritePanelRow("version, exit  |  sort: cpu, ram, threads, name, pid; r reverses");
+        WritePanelRow("processes [count] --name <text>, process <pid>, watch <pid>");
+        WritePanelRow("start <executable>, kill <pid>, cpu [count] --interval-ms <ms>");
+        WritePanelRow("memory [count], dashboard [sort] [r], services");
+        WritePanelRow("services --name <text>, service <name>");
+        WritePanelRow("help, version, exit");
+        WritePanelRow("Tip: process <pid> shows current and peak memory");
+        WritePanelRow("Sort: cpu, ram, threads, name, pid; r reverses");
         if (refreshing)
             WritePanelRow("Refreshing every 2 seconds. Press Q or Ctrl+C to return.");
         WritePanelBorder('└', '┘');
@@ -190,8 +206,35 @@ public sealed class ConsoleRenderer : IConsoleRenderer
         WriteLine(cpuPercent.HasValue
             ? $"  CPU      {FormatPercent(cpuPercent.Value),5}%  {UsageBar(cpuPercent.Value)}"
             : "  CPU      --  process CPU unavailable during sampling");
-        WriteLine($"  Memory   {FormatBytes(process.MemoryBytes)}");
+        // Show past peak working set next to current memory so users can tell them apart.
+        var peakMemoryText = process.PeakMemoryBytes.HasValue
+            ? FormatBytes(process.PeakMemoryBytes.Value)
+            : "unavailable";
+        WriteLine($"  Memory   {FormatBytes(process.MemoryBytes)} (current)  |  Peak: {peakMemoryText} (past peak)");
         WriteLine($"  Threads  {process.ThreadCount}");
+
+        if (process.StartedAt.HasValue)
+        {
+            var uptime = DateTimeOffset.UtcNow - process.StartedAt.Value;
+            var positiveUptime = uptime < TimeSpan.Zero ? TimeSpan.Zero : uptime;
+            WriteLine($"  Started  {process.StartedAt.Value.ToLocalTime():g}");
+            WriteLine($"  Uptime   {FormatDuration(positiveUptime)}");
+        }
+        else
+        {
+            WriteLine("  Started  unavailable");
+            WriteLine("  Uptime   unavailable");
+        }
+    }
+
+    // Refresh one process using the same values as the normal detail screen.
+    public void ShowWatch(ProcessInfo process, bool refreshing)
+    {
+        ClearForDashboard();
+        WriteSection("WATCH", $"Live process  {DateTime.Now:HH:mm:ss}");
+        ShowProcess(process, process.CpuPercent);
+        if (refreshing)
+            WriteMuted("  Refreshing every 2 seconds. Press Q or Ctrl+C to return.");
     }
 
     // Show thread details, dropping columns in narrow terminals.
@@ -222,6 +265,77 @@ public sealed class ConsoleRenderer : IConsoleRenderer
         }
     }
 
+    // Show a live snapshot of Windows services, counts, and hidden row count.
+    public void ShowServices(IReadOnlyList<WindowsServiceInfo> services, DateTimeOffset updatedAt, bool refreshing, string? nameFilter)
+    {
+        ClearForDashboard();
+
+        var runningCount = services.Count(s => s.State.Equals("Running", StringComparison.OrdinalIgnoreCase));
+        var stoppedCount = services.Count(s => s.State.Equals("Stopped", StringComparison.OrdinalIgnoreCase));
+
+        var heading = nameFilter is null ? "Live overview" : $"Matches for '{nameFilter}'";
+        WriteSection("WINDOWS SERVICES", $"{heading}  {updatedAt.ToLocalTime():HH:mm:ss}");
+        if (nameFilter is not null)
+            WriteLine($"  {services.Count} matching services");
+        WriteLine($"  Status: {runningCount} Running, {stoppedCount} Stopped");
+        WriteLine("");
+
+        if (services.Count == 0)
+        {
+            WriteMuted(nameFilter is null ? "  No Windows services to show." : "  No matching services.");
+            if (refreshing)
+                WriteMuted("  Refreshing every 2 seconds. Press Q or Ctrl+C to return.");
+            return;
+        }
+
+        var visibleServices = services
+            .OrderBy(service => service.Name, StringComparer.OrdinalIgnoreCase)
+            .Take(MaxVisibleServices)
+            .ToList();
+        var hiddenCount = services.Count - visibleServices.Count;
+        var width = GetConsoleWidth();
+
+        if (width < 55)
+        {
+            var nameWidth = Math.Max(12, width - 16);
+            WriteTableHeader($"  {"NAME".PadRight(nameWidth)}  {"STATE",-10}");
+            foreach (var service in visibleServices)
+                WriteLine($"  {Shorten(service.Name, nameWidth).PadRight(nameWidth)}  {Shorten(service.State, 10),-10}");
+        }
+        else
+        {
+            var displayWidth = Math.Clamp(width - 38, 16, 34);
+            WriteTableHeader($"  {"NAME",-22}  {"DISPLAY NAME".PadRight(displayWidth)}  {"STATE",-10}");
+            foreach (var service in visibleServices)
+            {
+                var name = Shorten(service.Name, 22).PadRight(22);
+                var displayName = Shorten(service.DisplayName, displayWidth).PadRight(displayWidth);
+                WriteLine($"  {name}  {displayName}  {Shorten(service.State, 10),-10}");
+            }
+        }
+
+        WriteLine("");
+        var footerNotes = new System.Collections.Generic.List<string>();
+        if (hiddenCount > 0)
+            footerNotes.Add($"+ {hiddenCount} more services not shown.");
+        if (refreshing)
+            footerNotes.Add("Press Q or Ctrl+C to return.");
+        if (footerNotes.Count > 0)
+            WriteMuted("  " + string.Join(" ", footerNotes));
+    }
+
+    // Show a service's basic status and optional Windows details.
+    public void ShowServiceDetail(WindowsServiceInfo service)
+    {
+        WriteSection("SERVICE", service.Name);
+        WriteLine($"  Display name  {service.DisplayName}");
+        WriteLine($"  State         {service.State}");
+        WriteLine($"  Startup type  {service.StartupType ?? "unavailable"}");
+        WriteLine($"  Description   {service.Description ?? "unavailable"}");
+        WriteLine($"  Host PID      {service.HostProcessId?.ToString() ?? "unavailable"}");
+        WriteMuted("  A host PID may be shared by several services.");
+    }
+
     // Clear only a real console so dashboard redraws do not pile up.
     private static void ClearForDashboard()
     {
@@ -232,7 +346,7 @@ public sealed class ConsoleRenderer : IConsoleRenderer
         {
             Console.Clear();
         }
-        catch (IOException)
+        catch (System.IO.IOException)
         {
             // Some terminals cannot clear their screen; printing still works.
         }
@@ -323,6 +437,25 @@ public sealed class ConsoleRenderer : IConsoleRenderer
         return $"{value} B";
     }
 
+    // Format a duration into a compact uptime string for the process summary.
+    private static string FormatDuration(TimeSpan duration)
+    {
+        if (duration.TotalSeconds < 1)
+            return "< 1s";
+
+        var days = (int)duration.TotalDays;
+        if (days > 0)
+            return $"{days}d {duration.Hours}h {duration.Minutes}m";
+
+        if (duration.TotalHours >= 1)
+            return $"{duration.Hours}h {duration.Minutes}m";
+
+        if (duration.TotalMinutes >= 1)
+            return $"{duration.Minutes}m {duration.Seconds}s";
+
+        return $"{duration.Seconds}s";
+    }
+
     // Build an ASCII bar from a percentage.
     private static string UsageBar(double percent, int length = 10)
     {
@@ -342,7 +475,7 @@ public sealed class ConsoleRenderer : IConsoleRenderer
         {
             return Console.IsOutputRedirected ? 80 : Console.WindowWidth;
         }
-        catch (IOException)
+        catch (System.IO.IOException)
         {
             return 80;
         }

@@ -14,18 +14,21 @@ public sealed class CliApplication
     private readonly IProcessService _processService;
     private readonly ICpuMonitor _cpuMonitor;
     private readonly IMemoryMonitor _memoryMonitor;
+    private readonly IWindowsService _windowsServiceMonitor;
 
     // Receive the output and service dependencies from Program.cs.
     public CliApplication(
         IConsoleRenderer renderer,
         IProcessService processService,
         ICpuMonitor cpuMonitor,
-        IMemoryMonitor memoryMonitor)
+        IMemoryMonitor memoryMonitor,
+        IWindowsService windowsServiceMonitor)
     {
         _renderer = renderer;
         _processService = processService;
         _cpuMonitor = cpuMonitor;
         _memoryMonitor = memoryMonitor;
+        _windowsServiceMonitor = windowsServiceMonitor;
     }
 
     // Keep one CLI session open until the user types exit or closes input.
@@ -44,7 +47,12 @@ public sealed class CliApplication
             if (input.Equals("exit", StringComparison.OrdinalIgnoreCase))
                 return 0;
 
-            var commandArgs = input.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (!CommandParser.TryTokenize(input, out var commandArgs, out var error))
+            {
+                _renderer.ShowError(error!);
+                continue;
+            }
+
             Run(commandArgs);
         }
     }
@@ -68,20 +76,225 @@ public sealed class CliApplication
                 _renderer.WriteLine("WinTask CLI 0.1.0");
                 return 0;
             case CliCommandKind.Processes:
-                return ShowProcesses(command.Count);
+                return ShowProcesses(command.Count, command.NameFilter);
             case CliCommandKind.Process:
                 return ShowProcess(command.ProcessId!.Value);
+            case CliCommandKind.Start:
+                return StartProcess(command.Executable!);
             case CliCommandKind.Kill:
                 return Kill(command.ProcessId!.Value, command.Force);
             case CliCommandKind.Cpu:
-                return ShowCpu(command.Count);
+                return ShowCpu(command.Count, command.SampleMilliseconds);
             case CliCommandKind.Memory:
                 return ShowMemory(command.Count);
             case CliCommandKind.Dashboard:
                 return RunDashboard(command.Sort, command.Reverse);
+            case CliCommandKind.Services:
+                return RunServicesPanel(command.NameFilter);
+            case CliCommandKind.Service:
+                return ShowServiceDetails(command.ServiceName!);
+            case CliCommandKind.Watch:
+                return RunWatchPanel(command.ProcessId!.Value);
         }
 
         return 2;
+    }
+
+    // Keep showing one process until the user leaves or that process exits.
+    private int RunWatchPanel(int pid)
+    {
+        Process tracked;
+        try
+        {
+            tracked = Process.GetProcessById(pid);
+        }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException
+            or UnauthorizedAccessException or Win32Exception)
+        {
+            _renderer.ShowError($"Process {pid} was not found or could not be read.");
+            return 1;
+        }
+
+        using (tracked)
+        {
+            if (Console.IsInputRedirected || Console.IsOutputRedirected)
+                return ShowWatchSnapshot(pid, tracked, refreshing: false);
+
+            using var stop = new ManualResetEventSlim(false);
+            var previousControlCMode = Console.TreatControlCAsInput;
+            Console.TreatControlCAsInput = true;
+            ConsoleCancelEventHandler onCancel = (_, eventArgs) =>
+            {
+                eventArgs.Cancel = true;
+                stop.Set();
+            };
+            Console.CancelKeyPress += onCancel;
+            try
+            {
+                do
+                {
+                    var elapsed = Stopwatch.StartNew();
+                    var result = ShowWatchSnapshot(pid, tracked, refreshing: true);
+                    if (result != 0)
+                        return result;
+
+                    while (!stop.IsSet && elapsed.Elapsed < TimeSpan.FromSeconds(2))
+                    {
+                        if (Console.KeyAvailable)
+                        {
+                            var key = Console.ReadKey(intercept: true);
+                            if (key.Key is ConsoleKey.Q or ConsoleKey.Escape || key.KeyChar == '\u0003')
+                                stop.Set();
+                        }
+                        stop.Wait(TimeSpan.FromMilliseconds(100));
+                    }
+                }
+                while (!stop.IsSet);
+            }
+            finally
+            {
+                Console.CancelKeyPress -= onCancel;
+                Console.TreatControlCAsInput = previousControlCMode;
+            }
+        }
+
+        _renderer.WriteLine("Watch panel closed.");
+        return 0;
+    }
+
+    // Read the original process handle so a reused PID cannot switch the panel.
+    private int ShowWatchSnapshot(int pid, Process tracked, bool refreshing)
+    {
+        try
+        {
+            if (tracked.HasExited)
+            {
+                _renderer.ShowError($"Process {pid} has exited.");
+                return 1;
+            }
+
+            var process = _cpuMonitor.CaptureSingleProcess(pid, TimeSpan.FromSeconds(1), _processService);
+            if (tracked.HasExited || process is null)
+            {
+                _renderer.ShowError($"Process {pid} exited or could not be read.");
+                return 1;
+            }
+
+            // The CPU monitor preserves live readings; the process service supplies past peak memory.
+            var details = _processService.GetProcess(pid);
+            if (tracked.HasExited || details is null)
+            {
+                _renderer.ShowError($"Process {pid} exited or could not be read.");
+                return 1;
+            }
+            process = process with { PeakMemoryBytes = details.PeakMemoryBytes };
+            _renderer.ShowWatch(process, refreshing);
+            return 0;
+        }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException
+            or UnauthorizedAccessException or Win32Exception or NotSupportedException)
+        {
+            _renderer.ShowError(exception.Message);
+            return 2;
+        }
+    }
+
+    // Refresh the services panel every two seconds until Ctrl+C returns to the prompt.
+    private int RunServicesPanel(string? nameFilter)
+    {
+        if (Console.IsInputRedirected || Console.IsOutputRedirected)
+            return ShowServicesSnapshot(refreshing: false, nameFilter);
+
+        using var stop = new ManualResetEventSlim(false);
+        var previousControlCMode = Console.TreatControlCAsInput;
+        Console.TreatControlCAsInput = true;
+        ConsoleCancelEventHandler onCancel = (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            stop.Set();
+        };
+        Console.CancelKeyPress += onCancel;
+        try
+        {
+            do
+            {
+                var elapsed = Stopwatch.StartNew();
+                var result = ShowServicesSnapshot(refreshing: true, nameFilter);
+                if (result != 0)
+                    return result;
+
+                while (!stop.IsSet && elapsed.Elapsed < TimeSpan.FromSeconds(2))
+                {
+                    if (Console.KeyAvailable)
+                    {
+                        var key = Console.ReadKey(intercept: true);
+                        if (key.Key is ConsoleKey.Q or ConsoleKey.Escape || key.KeyChar == '\u0003')
+                            stop.Set();
+                    }
+                    stop.Wait(TimeSpan.FromMilliseconds(100));
+                }
+            }
+            while (!stop.IsSet);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= onCancel;
+            Console.TreatControlCAsInput = previousControlCMode;
+        }
+
+        _renderer.WriteLine("Services panel closed.");
+        return 0;
+    }
+
+    // Fetch live services and send them to the renderer.
+    private int ShowServicesSnapshot(bool refreshing, string? nameFilter)
+    {
+        try
+        {
+            var services = _windowsServiceMonitor.GetServices(nameFilter);
+            _renderer.ShowServices(services, DateTimeOffset.UtcNow, refreshing, nameFilter);
+            return 0;
+        }
+        catch (Exception exception) when (exception is NotSupportedException or Win32Exception)
+        {
+            _renderer.ShowError(exception.Message);
+            return 2;
+        }
+    }
+
+    // Show one Windows service with any details the system allows us to read.
+    private int ShowServiceDetails(string name)
+    {
+        try
+        {
+            var service = _windowsServiceMonitor.GetServiceDetails(name);
+            if (service is null)
+            {
+                _renderer.ShowError($"Service '{name}' was not found or could not be read.");
+                return 1;
+            }
+
+            _renderer.ShowServiceDetail(service);
+            return 0;
+        }
+        catch (Exception exception) when (exception is NotSupportedException or Win32Exception)
+        {
+            _renderer.ShowError(exception.Message);
+            return 2;
+        }
+    }
+
+    // Start the requested executable and display its PID or a useful error.
+    private int StartProcess(string executable)
+    {
+        if (_processService.TryStart(executable, out _, out var message))
+        {
+            _renderer.WriteLine(message);
+            return 0;
+        }
+
+        _renderer.ShowError(message);
+        return 1;
     }
 
     // Refresh the dashboard every two seconds until Ctrl+C returns to the prompt.
@@ -158,32 +371,32 @@ public sealed class CliApplication
         IReadOnlyDictionary<int, double> processCpuPercent,
         DashboardSort sort,
         bool reverse) => sort switch
-    {
-        DashboardSort.Cpu => processes
-            .OrderBy(process => !processCpuPercent.ContainsKey(process.ProcessId))
-            .ThenBy(process => (reverse ? 1d : -1d) *
-                (processCpuPercent.TryGetValue(process.ProcessId, out var value) ? value : 0d))
-            .ThenBy(process => process.ProcessId),
-        DashboardSort.Threads => reverse
-            ? processes.OrderBy(process => process.ThreadCount).ThenBy(process => process.ProcessId)
-            : processes.OrderByDescending(process => process.ThreadCount).ThenBy(process => process.ProcessId),
-        DashboardSort.Name => reverse
-            ? processes.OrderByDescending(process => process.Name, StringComparer.OrdinalIgnoreCase).ThenBy(process => process.ProcessId)
-            : processes.OrderBy(process => process.Name, StringComparer.OrdinalIgnoreCase).ThenBy(process => process.ProcessId),
-        DashboardSort.Pid => reverse
-            ? processes.OrderByDescending(process => process.ProcessId)
-            : processes.OrderBy(process => process.ProcessId),
-        _ => reverse
-            ? processes.OrderBy(process => process.MemoryBytes).ThenBy(process => process.ProcessId)
-            : processes.OrderByDescending(process => process.MemoryBytes).ThenBy(process => process.ProcessId)
-    };
+        {
+            DashboardSort.Cpu => processes
+                .OrderBy(process => !processCpuPercent.ContainsKey(process.ProcessId))
+                .ThenBy(process => (reverse ? 1d : -1d) *
+                    (processCpuPercent.TryGetValue(process.ProcessId, out var value) ? value : 0d))
+                .ThenBy(process => process.ProcessId),
+            DashboardSort.Threads => reverse
+                ? processes.OrderBy(process => process.ThreadCount).ThenBy(process => process.ProcessId)
+                : processes.OrderByDescending(process => process.ThreadCount).ThenBy(process => process.ProcessId),
+            DashboardSort.Name => reverse
+                ? processes.OrderByDescending(process => process.Name, StringComparer.OrdinalIgnoreCase).ThenBy(process => process.ProcessId)
+                : processes.OrderBy(process => process.Name, StringComparer.OrdinalIgnoreCase).ThenBy(process => process.ProcessId),
+            DashboardSort.Pid => reverse
+                ? processes.OrderByDescending(process => process.ProcessId)
+                : processes.OrderBy(process => process.ProcessId),
+            _ => reverse
+                ? processes.OrderBy(process => process.MemoryBytes).ThenBy(process => process.ProcessId)
+                : processes.OrderByDescending(process => process.MemoryBytes).ThenBy(process => process.ProcessId)
+        };
 
     // Capture CPU and expand the ranked list when more than five rows are requested.
-    private int ShowCpu(int? count)
+    private int ShowCpu(int? count, int? sampleMilliseconds)
     {
         try
         {
-            var snapshot = _cpuMonitor.Capture(TimeSpan.FromSeconds(1));
+            var snapshot = _cpuMonitor.Capture(TimeSpan.FromMilliseconds(sampleMilliseconds ?? 1000));
             if (count > DefaultTopProcessCount)
             {
                 var additional = _processService.GetProcesses()
@@ -241,12 +454,12 @@ public sealed class CliApplication
     }
 
     // Sample CPU, then fetch and sort the requested number of process rows.
-    private int ShowProcesses(int? count)
+    private int ShowProcesses(int? count, string? nameFilter)
     {
         try
         {
             var cpu = _cpuMonitor.Capture(TimeSpan.FromSeconds(1));
-            var processes = _processService.GetProcesses()
+            var processes = _processService.GetProcesses(nameFilter)
                 .OrderBy(process => process.ProcessId)
                 .Take(count ?? int.MaxValue)
                 .ToList();
